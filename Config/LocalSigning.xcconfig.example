@@ -1,0 +1,9 @@
+// Copy this file to Config/LocalSigning.xcconfig (gitignored) to override signing & optional local defaults.
+// Never commit personal Apple Team IDs, bundle IDs, passcodes, or street coordinates into Git.
+DEVELOPMENT_TEAM =
+PRODUCT_BUNDLE_IDENTIFIER = com.telematicslab.demo
+CODE_SIGN_STYLE = Automatic
+TELEMATICS_DEFAULT_CLOUD_URL =
+TELEMATICS_DEFAULT_PASSCODE =
+TELEMATICS_DEFAULT_HOME_LAT =
+TELEMATICS_DEFAULT_HOME_LON =
