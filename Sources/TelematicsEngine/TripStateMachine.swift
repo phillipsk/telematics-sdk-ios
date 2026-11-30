@@ -16,6 +16,14 @@ public final class TripStateMachine {
 
     public func getTransitions() -> [FsmTransition] { transitions }
 
+    public func resetTransitionsForNewTrip() {
+        let last = transitions.last
+        transitions.removeAll()
+        if let last, last.to == .recording {
+            transitions.append(last)
+        }
+    }
+
     public func stopPendingRemainingSec(nowMs: Int64, stopHysteresisMs: Int64) -> Int {
         guard state == .stopPending, stopPendingSinceMs > 0 else { return 0 }
         let rem = max(0, stopHysteresisMs - max(0, nowMs - stopPendingSinceMs))

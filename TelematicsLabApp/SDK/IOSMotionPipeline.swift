@@ -3,8 +3,45 @@ import CoreMotion
 import UIKit
 import TelematicsEngine
 
-/// Owns 50 Hz CoreMotion CMDeviceMotion (gravity + userAcceleration + attitude rotationMatrix + 3-axis gyro)
-/// plus low-power CMMotionActivityManager transitions (.automotive / .cycling / .stationary).
+struct ImuRawPacket: Sendable {
+    let nowMs: Int64
+    let linear: (Float, Float, Float)
+    let raw: (Float, Float, Float)
+    let rot9: [Float]
+    let gyro: (Float, Float, Float)
+    let pitchDeg: Float
+    let rollDeg: Float
+    let azimuthDeg: Float
+    let gyroMag: Float
+    let handheld: Bool
+}
+
+private final class ImuBatchAccumulator: @unchecked Sendable {
+    private var buffer: [ImuRawPacket] = []
+    private let batchSize: Int
+
+    init(batchSize: Int = 5) {
+        self.batchSize = batchSize
+        self.buffer.reserveCapacity(batchSize)
+    }
+
+    func push(_ packet: ImuRawPacket) -> [ImuRawPacket]? {
+        buffer.append(packet)
+        if buffer.count >= batchSize {
+            let out = buffer
+            buffer.removeAll(keepingCapacity: true)
+            return out
+        }
+        return nil
+    }
+
+    func clear() {
+        buffer.removeAll(keepingCapacity: true)
+    }
+}
+
+/// Owns 50 Hz CoreMotion CMDeviceMotion (gravity + userAcceleration + attitude rotationMatrix + 3-axis gyro),
+/// low-power CMMotionActivityManager transitions, and real lock-state observation.
 @MainActor
 final class IOSMotionPipeline {
 
@@ -16,12 +53,14 @@ final class IOSMotionPipeline {
         q.maxConcurrentOperationCount = 1
         return q
     }()
+    private let batcher = ImuBatchAccumulator(batchSize: 5)
 
     var onImuSample: ((_ nowMs: Int64, _ linearPhone: (Float, Float, Float), _ rawPhone: (Float, Float, Float), _ rot9: [Float], _ gyro: (Float, Float, Float), _ pitchDeg: Float, _ rollDeg: Float, _ azimuthDeg: Float, _ gyroMagRadS: Float, _ measuredHz: Float, _ handheld: Bool) -> Void)?
     var onDetectedMode: ((TransportMode, Bool) -> Void)? // (mode, isEnter)
 
     private(set) var motionAuthorized = false
     private(set) var activityUpdatesActive = false
+    private(set) var isDeviceUnlocked = true
     private var windowStartMs: Int64 = 0
     private var windowCount = 0
     private var measuredHz: Float = 0
@@ -29,6 +68,20 @@ final class IOSMotionPipeline {
     init() {
         UIDevice.current.isBatteryMonitoringEnabled = true
         refreshAuthorization()
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.isDeviceUnlocked = false }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.isDeviceUnlocked = true }
+        }
     }
 
     func refreshAuthorization() {
@@ -37,8 +90,10 @@ final class IOSMotionPipeline {
 
     func startImu50Hz() {
         guard motionManager.isDeviceMotionAvailable else { return }
-        if motionManager.isDeviceMotionActive { motionManager.stopDeviceMotionUpdates() }
+        if motionManager.isDeviceMotionActive { return }
+        batcher.clear()
         motionManager.deviceMotionUpdateInterval = 1.0 / 50.0
+        let acc = batcher
         motionManager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: imuQueue) { [weak self] motion, _ in
             guard let self, let m = motion else { return }
             let g = Double(CoordinateFrameMapper.gravityMs2)
@@ -65,16 +120,32 @@ final class IOSMotionPipeline {
             let azimuthDeg = ((rawYawDeg.truncatingRemainder(dividingBy: 360)) + 360).truncatingRemainder(dividingBy: 360)
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
+            let packet = ImuRawPacket(
+                nowMs: nowMs,
+                linear: lin,
+                raw: raw,
+                rot9: rot9,
+                gyro: (gx, gy, gz),
+                pitchDeg: pitchDeg,
+                rollDeg: rollDeg,
+                azimuthDeg: azimuthDeg,
+                gyroMag: gyroMag,
+                handheld: handheld
+            )
+            // Batch 5 samples (~100 ms) per @MainActor hop to cut CPU wakeups 5x
+            guard let batch = acc.push(packet) else { return }
             Task { @MainActor in
-                if self.windowStartMs == 0 { self.windowStartMs = nowMs }
-                self.windowCount += 1
-                let dt = nowMs - self.windowStartMs
-                if dt >= 1000 {
-                    self.measuredHz = Float(self.windowCount * 1000) / Float(dt)
-                    self.windowStartMs = nowMs
-                    self.windowCount = 0
+                for p in batch {
+                    if self.windowStartMs == 0 { self.windowStartMs = p.nowMs }
+                    self.windowCount += 1
+                    let dt = p.nowMs - self.windowStartMs
+                    if dt >= 1000 {
+                        self.measuredHz = Float(self.windowCount * 1000) / Float(dt)
+                        self.windowStartMs = p.nowMs
+                        self.windowCount = 0
+                    }
+                    self.onImuSample?(p.nowMs, p.linear, p.raw, p.rot9, p.gyro, p.pitchDeg, p.rollDeg, p.azimuthDeg, p.gyroMag, self.measuredHz, p.handheld)
                 }
-                self.onImuSample?(nowMs, lin, raw, rot9, (gx, gy, gz), pitchDeg, rollDeg, azimuthDeg, gyroMag, self.measuredHz, handheld)
             }
         }
     }
@@ -83,6 +154,7 @@ final class IOSMotionPipeline {
         if motionManager.isDeviceMotionActive {
             motionManager.stopDeviceMotionUpdates()
         }
+        batcher.clear()
     }
 
     func startActivityMonitoring() {

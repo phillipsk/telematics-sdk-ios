@@ -46,11 +46,11 @@ public final class LocationSpeedArbitrator {
         reportedSpeedMps: Double
     ) -> Float {
         var mph: Float = reportedSpeedMps >= 0 ? Float(reportedSpeedMps) * Self.mpsToMph : 0
-        if mph < 0.1 && hasLast && accuracyM >= 0.1 && accuracyM <= 35 {
+        if reportedSpeedMps < 0 && hasLast && accuracyM >= 0.1 && accuracyM <= 35 {
             let dtSec = Float(nowMs - lastValidMs) / 1000.0
             if dtSec >= 0.8 && dtSec <= 10.0 {
                 let meters = HomeDepartureEvaluator.distanceMeters(lat1: lastValidLat, lon1: lastValidLon, lat2: lat, lon2: lon)
-                let minDisp = max(6.0, accuracyM * 0.6)
+                let minDisp = max(12.0, accuracyM * 1.5)
                 if meters > minDisp && meters < 450 {
                     let derived = (meters / dtSec) * Self.mpsToMph
                     if derived <= 95 { mph = derived }

@@ -68,6 +68,7 @@ final class TelematicsSdkStore: ObservableObject {
     private var tripStartBatteryPct = 100
     private var lastTrackLat: Double?
     private var lastTrackLon: Double?
+    private var lastDistFixMs: Int64 = 0
     private var lastTrackSampleMs: Int64 = 0
     private var lastCheckpointMs: Int64 = 0
     private var vertGSqSum: Double = 0
@@ -89,6 +90,8 @@ final class TelematicsSdkStore: ObservableObject {
 
     private var simTask: Task<Void, Never>?
     private var uiTickerTask: Task<Void, Never>?
+    private var wakeWatchdogTask: Task<Void, Never>?
+    private var isAppActive: Bool = true
     private let bootDate = Date()
 
     init() {
@@ -112,16 +115,54 @@ final class TelematicsSdkStore: ObservableObject {
     }
 
     private func startUiTicker() {
-        uiTickerTask?.cancel()
+        guard isAppActive, uiTickerTask == nil else { return }
         uiTickerTask = Task { [weak self] in
             var tick = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 80_000_000) // ~12.5 Hz UI publish
-                guard let self else { break }
+                try? await Task.sleep(nanoseconds: 80_000_000) // ~12.5 Hz UI publish (foreground only)
+                guard let self, self.isAppActive else { break }
                 let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
                 self.publishLiveSnapshot(nowMs: nowMs, includeSlowFields: (tick % 12 == 0))
                 tick &+= 1
             }
+        }
+    }
+
+    private func stopUiTicker() {
+        uiTickerTask?.cancel()
+        uiTickerTask = nil
+    }
+
+    private func dropToDormantIfIdleAndBackground() {
+        guard !isAppActive, tripFsm.state == .idle, !isSimulatingTrip else { return }
+        wakeWatchdogTask?.cancel()
+        wakeWatchdogTask = nil
+        locationPipeline.dropToLowPowerWakeOnly()
+        motionPipeline.stopImu()
+    }
+
+    private func armWakeWatchdog() {
+        wakeWatchdogTask?.cancel()
+        wakeWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000_000) // 120s verification window before returning to dormant
+            guard !Task.isCancelled else { return }
+            self?.dropToDormantIfIdleAndBackground()
+        }
+    }
+
+    func onScenePhaseChanged(_ active: Bool) {
+        isAppActive = active
+        if active {
+            wakeWatchdogTask?.cancel()
+            wakeWatchdogTask = nil
+            motionPipeline.startImu50Hz()
+            locationPipeline.startHighAccuracyUpdates()
+            startUiTicker()
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            publishLiveSnapshot(nowMs: nowMs, includeSlowFields: true)
+        } else {
+            stopUiTicker()
+            dropToDormantIfIdleAndBackground()
         }
     }
 
@@ -134,12 +175,16 @@ final class TelematicsSdkStore: ObservableObject {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             if exited {
                 self.homeEvaluator.onGeofenceExit(nowMs: nowMs)
-                if self.config.autoDetectEnabled {
+                if self.config.autoDetectEnabled && !self.isSimulatingTrip {
                     self.locationPipeline.startHighAccuracyUpdates()
                     self.motionPipeline.startImu50Hz()
+                    if !self.isAppActive && self.tripFsm.state == .idle {
+                        self.armWakeWatchdog()
+                    }
                 }
             } else {
                 self.homeEvaluator.onGeofenceEnter()
+                self.dropToDormantIfIdleAndBackground()
             }
         }
         locationPipeline.onLocationUpdate = { [weak self] health, _ in
@@ -171,30 +216,46 @@ final class TelematicsSdkStore: ObservableObject {
                 if isEnter {
                     self.lastMotionSignal = "AUTOMOTIVE ENTER"
                     self.homeEvaluator.onVehicleActivityEnter(nowMs: nowMs)
-                    if self.config.autoDetectEnabled {
+                    if self.config.autoDetectEnabled && !self.isSimulatingTrip {
                         self.locationPipeline.startHighAccuracyUpdates()
                         self.motionPipeline.startImu50Hz()
+                        if !self.isAppActive && self.tripFsm.state == .idle {
+                            self.armWakeWatchdog()
+                        }
                     }
                 } else {
                     self.lastMotionSignal = "STATIONARY / EXIT"
                     self.homeEvaluator.onVehicleActivityExit()
+                    self.dropToDormantIfIdleAndBackground()
                 }
             } else if mode == .bicycle && isEnter {
                 self.lastMotionSignal = "CYCLING ENTER"
+                if self.config.autoDetectEnabled && !self.isSimulatingTrip {
+                    self.locationPipeline.startHighAccuracyUpdates()
+                    self.motionPipeline.startImu50Hz()
+                    if !self.isAppActive && self.tripFsm.state == .idle {
+                        self.armWakeWatchdog()
+                    }
+                }
             }
         }
     }
 
     func refreshAllState() {
         refreshPermissions()
-        motionPipeline.startImu50Hz()
         if config.motionPromptsEnabled {
             motionPipeline.startActivityMonitoring()
         }
         motionPromptsActive = config.motionPromptsEnabled && motionPipeline.motionAuthorized
         if config.autoDetectEnabled {
             locationPipeline.startPassiveWakeMonitors()
+        }
+        if isAppActive || tripFsm.state != .idle {
+            motionPipeline.startImu50Hz()
             locationPipeline.startHighAccuracyUpdates()
+        } else {
+            locationPipeline.dropToLowPowerWakeOnly()
+            motionPipeline.stopImu()
         }
         locationPipeline.syncHomeGeofence(config: homeGeofence)
         isGeofenceRegistered = locationPipeline.isGeofenceRegistered
@@ -255,6 +316,7 @@ final class TelematicsSdkStore: ObservableObject {
         let rec = finalizeCurrentTrip(nowMs: nowMs, isSimulated: false)
         tripFsm.markFinalized(nowMs: nowMs)
         persistAndUpload(rec)
+        dropToDormantIfIdleAndBackground()
         publishLiveSnapshot(nowMs: nowMs, includeSlowFields: true)
     }
 
@@ -263,8 +325,10 @@ final class TelematicsSdkStore: ObservableObject {
         storage.saveConfig(config)
         if config.autoDetectEnabled {
             locationPipeline.startPassiveWakeMonitors()
-            locationPipeline.startHighAccuracyUpdates()
-        } else if tripFsm.state == .idle {
+            if isAppActive || tripFsm.state != .idle {
+                locationPipeline.startHighAccuracyUpdates()
+            }
+        } else if tripFsm.state == .idle && !isAppActive {
             locationPipeline.dropToLowPowerWakeOnly()
         }
         if config.motionPromptsEnabled {
@@ -398,7 +462,8 @@ final class TelematicsSdkStore: ObservableObject {
                     pitchDeg: 62,
                     rollDeg: 0,
                     azimuthDeg: 35,
-                    handheld: tick.handheld
+                    handheld: tick.handheld,
+                    simulatedScreenOn: tick.screenOn
                 )
                 try? await Task.sleep(nanoseconds: 40_000_000)
             }
@@ -540,7 +605,8 @@ final class TelematicsSdkStore: ObservableObject {
         pitchDeg: Float,
         rollDeg: Float,
         azimuthDeg: Float,
-        handheld: Bool
+        handheld: Bool,
+        simulatedScreenOn: Bool? = nil
     ) {
         var mapped = frameMapper.map(
             linearPhone: linear,
@@ -583,21 +649,27 @@ final class TelematicsSdkStore: ObservableObject {
         }
 
         if tripFsm.state == .recording || tripFsm.state == .stopPending {
+            let effectiveScreenOn = simulatedScreenOn ?? (!config.simulatedScreenOff && motionPipeline.isDeviceUnlocked && isAppActive)
             let out = eventDetector.processSample(
                 nowMs: nowMs,
                 longG: mapped.filteredLongG,
                 latG: mapped.filteredLatG,
                 rawTotalG: mapped.rawTotalG,
+                gyroX: gyro.0,
+                gyroY: gyro.1,
                 gyroZ: gyro.2,
                 speedMph: rawGnss.speedMph,
                 lat: rawGnss.lat,
                 lon: rawGnss.lon,
-                screenOn: !config.simulatedScreenOff,
+                screenOn: effectiveScreenOn,
                 handheld: handheld,
                 config: config
             )
             if !out.newEvents.isEmpty {
                 tripEvents.append(contentsOf: attachWaveforms(out.newEvents))
+            }
+            if !out.newImpacts.isEmpty {
+                tripImpacts.append(contentsOf: out.newImpacts)
             }
             vertGSqSum += Double(mapped.filteredVertG * mapped.filteredVertG)
             vertGSampleCount += 1
@@ -609,7 +681,7 @@ final class TelematicsSdkStore: ObservableObject {
                     es: es, ts: nowMs, lat: rawGnss.lat, lon: rawGnss.lon, alt: rawGnss.altitudeM,
                     sp: rawGnss.speedMph, br: rawGnss.bearingDeg, ac: rawGnss.accuracyMeters, sat: rawGnss.satellitesUsed,
                     lg: mapped.filteredLongG, lt: mapped.filteredLatG, vt: mapped.filteredVertG, rt: mapped.rawTotalG,
-                    yw: gyro.2, sc: !config.simulatedScreenOff, hh: handheld
+                    yw: gyro.2, sc: effectiveScreenOn, hh: handheld
                 ))
             }
             if !isSimulatingTrip && nowMs - lastCheckpointMs >= 15_000 {
@@ -644,6 +716,8 @@ final class TelematicsSdkStore: ObservableObject {
         }
 
         if transitioned == .recording && tripStartTimeMs == 0 {
+            wakeWatchdogTask?.cancel()
+            wakeWatchdogTask = nil
             beginTripSession(nowMs: nowMs)
             notifier.notifyRecordingStarted(label: config.activeTripLabel, mode: config.activeTransportMode, seatRole: config.defaultSeatRole)
             notifier.speakCue("Telematics recording started", enabled: config.voiceCuesEnabled)
@@ -651,29 +725,42 @@ final class TelematicsSdkStore: ObservableObject {
             let rec = finalizeCurrentTrip(nowMs: nowMs, isSimulated: false)
             tripFsm.markFinalized(nowMs: nowMs)
             persistAndUpload(rec)
+            dropToDormantIfIdleAndBackground()
         }
 
-        if (tripFsm.state == .recording || tripFsm.state == .stopPending) && g.hasFix && g.accuracyMeters <= 55 {
-            if let pLat = lastTrackLat, let pLon = lastTrackLon {
+        let isLowSpeedMode = config.activeTransportMode != .car
+        let maxAcc: Float = isLowSpeedMode ? 30 : 55
+        let maxJumpM: Float = isLowSpeedMode ? 150 : 500
+        let minStepM: Float = (isLowSpeedMode && g.speedMph < 0.7) ? 2.5 : 0.7
+        let minDistSpd: Float = isLowSpeedMode ? 0.7 : 1.5
+        if (tripFsm.state == .recording || tripFsm.state == .stopPending) && g.hasFix && g.accuracyMeters <= maxAcc {
+            if let pLat = lastTrackLat, let pLon = lastTrackLon, g.speedMph >= minDistSpd {
                 let m = HomeDepartureEvaluator.distanceMeters(lat1: pLat, lon1: pLon, lat2: g.lat, lon2: g.lon)
-                if m >= 0.7 && m <= 500 {
+                let dtSec = lastDistFixMs > 0 ? Float(nowMs - lastDistFixMs) / 1000.0 : 0
+                let plausibleRate = lastDistFixMs == 0 || (dtSec >= 0.4 && m / dtSec <= 45)
+                if m >= minStepM && m <= maxJumpM && plausibleRate {
                     rawDistanceMiles += m / 1609.344
                 }
             }
             lastTrackLat = g.lat
             lastTrackLon = g.lon
+            lastDistFixMs = nowMs
         }
-        publishLiveSnapshot(nowMs: nowMs, includeSlowFields: true)
+        if isAppActive {
+            publishLiveSnapshot(nowMs: nowMs, includeSlowFields: true)
+        }
     }
 
     private func beginTripSession(nowMs: Int64) {
         homeEvaluator.onTripStarted()
+        tripFsm.resetTransitionsForNewTrip()
         currentTripId = String(UUID().uuidString.prefix(8)).lowercased()
         tripStartTimeMs = nowMs
         rawDistanceMiles = 0
         rawMaxSpeedMph = rawGnss.speedMph
         lastTrackLat = rawGnss.hasFix ? rawGnss.lat : nil
         lastTrackLon = rawGnss.hasFix ? rawGnss.lon : nil
+        lastDistFixMs = 0
         lastTrackSampleMs = 0
         lastCheckpointMs = nowMs
         vertGSqSum = 0

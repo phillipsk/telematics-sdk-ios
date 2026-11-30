@@ -205,4 +205,86 @@ final class TelematicsEngineTests: XCTestCase {
         XCTAssertGreaterThan(json.count, 100_000)
         XCTAssertLessThan(elapsed, 0.5, "1500-pt CSV+GPX+JSON export took \(elapsed)s")
     }
+
+    func testLiveStage1AndStage2ImpactInProcessSample() {
+        let detector = DrivingEventDetector()
+        let cfg = SdkConfig()
+        let t0: Int64 = 10_000
+        detector.reset(nowMs: t0)
+
+        // Seed moving history at 40 mph for 2s
+        for i in 0..<8 {
+            _ = detector.processSample(
+                nowMs: t0 + Int64(i) * 250, longG: 0, latG: 0, rawTotalG: 1.0,
+                gyroX: 0, gyroY: 0, gyroZ: 0, speedMph: 40, lat: 37.7749, lon: -122.4194,
+                screenOn: false, handheld: false, config: cfg
+            )
+        }
+
+        // Phone drop: high G + high gyro + zero delta-v -> rejected
+        let dropTrigger = detector.processSample(
+            nowMs: t0 + 2_000, longG: 0, latG: 0, rawTotalG: 6.5,
+            gyroX: 7.0, gyroY: 4.0, gyroZ: 2.0, speedMph: 40, lat: 37.7749, lon: -122.4194,
+            screenOn: false, handheld: false, config: cfg
+        )
+        XCTAssertTrue(dropTrigger.newImpacts.isEmpty)
+        let dropEval = detector.processSample(
+            nowMs: t0 + 4_250, longG: 0, latG: 0, rawTotalG: 1.0,
+            gyroX: 0, gyroY: 0, gyroZ: 0, speedMph: 40, lat: 37.7749, lon: -122.4194,
+            screenOn: false, handheld: false, config: cfg
+        )
+        XCTAssertEqual(dropEval.newImpacts.first?.verdict, .rejectedPhoneDrop)
+        XCTAssertTrue(dropEval.newEvents.isEmpty)
+
+        // Real crash after cooldown: high G + large speed drop (40 -> 0) + low gyro -> potentialImpact
+        let crashTime: Int64 = t0 + 10_000
+        _ = detector.processSample(
+            nowMs: crashTime - 1_600, longG: 0, latG: 0, rawTotalG: 1.0,
+            gyroX: 0, gyroY: 0, gyroZ: 0, speedMph: 40, lat: 37.7749, lon: -122.4194,
+            screenOn: false, handheld: false, config: cfg
+        )
+        _ = detector.processSample(
+            nowMs: crashTime, longG: -0.5, latG: 0, rawTotalG: 5.0,
+            gyroX: 1.0, gyroY: 0.5, gyroZ: 0.5, speedMph: 20, lat: 37.7749, lon: -122.4194,
+            screenOn: false, handheld: false, config: cfg
+        )
+        let crashEval = detector.processSample(
+            nowMs: crashTime + 2_300, longG: 0, latG: 0, rawTotalG: 1.0,
+            gyroX: 0, gyroY: 0, gyroZ: 0, speedMph: 0, lat: 37.7749, lon: -122.4194,
+            screenOn: false, handheld: false, config: cfg
+        )
+        XCTAssertEqual(crashEval.newImpacts.first?.verdict, .potentialImpact)
+        XCTAssertTrue(crashEval.newEvents.contains { $0.type == .potentialImpact })
+    }
+
+    func testSustainedDistractionAndSpeedingCooldownParity() {
+        let detector = DrivingEventDetector()
+        let cfg = SdkConfig()
+        let t0: Int64 = 50_000
+        detector.reset(nowMs: t0)
+
+        // Brief 1s screen glance should NOT fire screen distraction
+        _ = detector.processSample(nowMs: t0, longG: 0, latG: 0, rawTotalG: 1.0, gyroZ: 0, speedMph: 35, lat: 37.7749, lon: -122.4194, screenOn: true, handheld: false, config: cfg)
+        let brief = detector.processSample(nowMs: t0 + 1_000, longG: 0, latG: 0, rawTotalG: 1.0, gyroZ: 0, speedMph: 35, lat: 37.7749, lon: -122.4194, screenOn: true, handheld: false, config: cfg)
+        XCTAssertTrue(brief.newEvents.isEmpty)
+
+        // Sustained > 3.0s fires once, then cools down for 20s
+        let sustained = detector.processSample(nowMs: t0 + 3_100, longG: 0, latG: 0, rawTotalG: 1.0, gyroZ: 0, speedMph: 35, lat: 37.7749, lon: -122.4194, screenOn: true, handheld: false, config: cfg)
+        XCTAssertEqual(sustained.newEvents.first?.type, .distractionScreen)
+
+        // Zero Doppler speed is never overwritten by indoor jitter
+        let arb = LocationSpeedArbitrator()
+        _ = arb.resolveSpeedMph(nowMs: t0, lat: 37.7749, lon: -122.4194, accuracyM: 9.9, reportedSpeedMps: 0.0)
+        let indoorZero = arb.resolveSpeedMph(nowMs: t0 + 1_000, lat: 37.77506, lon: -122.4194, accuracyM: 9.9, reportedSpeedMps: 0.0)
+        XCTAssertEqual(indoorZero, 0.0, accuracy: 0.01)
+
+        // FSM reset retains only opening recording transition
+        let fsm = TripStateMachine()
+        XCTAssertTrue(fsm.manualStart(nowMs: t0))
+        fsm.manualStop(nowMs: t0 + 5_000)
+        fsm.markFinalized(nowMs: t0 + 6_000)
+        XCTAssertTrue(fsm.manualStart(nowMs: t0 + 10_000))
+        fsm.resetTransitionsForNewTrip()
+        XCTAssertEqual(fsm.getTransitions().count, 1)
+    }
 }

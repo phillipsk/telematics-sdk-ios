@@ -11,6 +11,7 @@ struct MainTabItem {
 
 @main
 struct TelematicsLabApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var store = TelematicsSdkStore()
     @State private var selectedTab: Int = 0
 
@@ -87,6 +88,9 @@ struct TelematicsLabApp: App {
                 }
             }
             .ignoresSafeArea(.keyboard, edges: .bottom)
+            .onChange(of: scenePhase) { _, newPhase in
+                store.onScenePhaseChanged(newPhase == .active)
+            }
         }
     }
 }
