@@ -2,10 +2,8 @@
 
 Native SwiftUI + `CoreLocation` + `CoreMotion` + `MapKit` telematics engine and interactive lab app built in pure Swift to demonstrate mobile sensor fusion, background trip detection, crash classification, interactive route/waveform analysis, and cross-platform telemetry sync.
 
-> **Live Cloud Workbench (Temporary Demo Access):**
-> - **URL:** https://telematics-sdk-workbench-687901748717.us-central1.run.app
-> - **One-Click Unlock:** https://telematics-sdk-workbench-687901748717.us-central1.run.app/?unlock=DriveLab-2026!
-> - **Temporary Passcode:** `DriveLab-2026!` *(public demo access to inspect synced multi-device trips & interactive Map/Chart replay; scheduled for removal/rotation next week)*
+> **Live Cloud Workbench (Public Read-Only Demo):**
+> - **URL:** https://telematics-sdk-workbench-687901748717.us-central1.run.app *(no passcode required to browse synced multi-device trips, interactive Map/Chart replay, and JSON/CSV/GPX downloads; write/delete/config endpoints remain passcode-authenticated)*
 >
 > **Companion Android & Web Workbench Repository:** Kotlin SDK, Jetpack Compose app, and Node/HTML5 Workbench maintained in [phillipsk/telematics-sdk-lab](https://github.com/phillipsk/telematics-sdk-lab).
 
